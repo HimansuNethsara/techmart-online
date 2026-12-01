@@ -5,7 +5,7 @@
   <img src="https://img.shields.io/badge/Jakarta_EE_10-005C9E?style=for-the-badge&logo=eclipse-ee4j&logoColor=white" alt="Jakarta EE" />
   <img src="https://img.shields.io/badge/EclipseLink-59666C?style=for-the-badge&logo=eclipse&logoColor=white" alt="EclipseLink" />
   <img src="https://img.shields.io/badge/MySQL-00000F?style=for-the-badge&logo=mysql&logoColor=white" alt="MySQL" />
-  <img src="https://img.shields.io/badge/Payara_/_GlassFish-005C9E?style=for-the-badge&logo=glassfish&logoColor=white" alt="Payara" />
+  <img src="https://img.shields.io/badge/Payara_6.2025.11-005C9E?style=for-the-badge&logo=payara&logoColor=white" alt="Payara 6" />
 </p>
 
 <p align="center">
@@ -23,21 +23,50 @@ The backend leverages the full power of Jakarta EE, utilizing Stateless, Statefu
 ## ✨ Key Features
 
 ### 🛍️ Customer Shopping
-- Registration, login, and secure session management.
+- Registration, login, and user authentication with HTTP session-based access management.
 - Dynamic product catalog with category browsing and search.
 - Persistent shopping cart (add, update, remove items).
 - Seamless checkout process, order history, and pending-order cancellation.
 
 ### 📦 Inventory & Admin
 - Comprehensive warehouse-based stock management and reorder thresholds.
-- **Automated JMS Messaging:** Automatic stock deduction after checkout and low-stock notifications using a JMS Topic.
+- **Automated JMS Messaging:** Automatic stock deduction after checkout and low-stock notifications.
 - Singleton inventory cache for optimized performance.
 - Dedicated admin dashboard for product management, customer viewing, and live performance metrics.
 
-### ⚙️ Enterprise Architecture
-- **JMS Queues & Topics:** `jms/OrderProcessingQueue` (Checkout) and `jms/LowStockTopic` (Inventory alerts).
-- **Asynchronous Processing:** Message-Driven Beans (MDB) and asynchronous EJB methods for order notifications.
-- **Web Monitoring:** Custom servlet filters for in-memory request performance tracking and live activity polling.
+### ⚙️ Enterprise Components & Design Patterns
+
+| Component | Implementation |
+| :--- | :--- |
+| **Stateful EJB** | `ShoppingCartServiceBean` |
+| **Stateless EJB** | `ProductCatalogServiceBean`, DAOs |
+| **Singleton EJB** | `InventoryCacheServiceBean` |
+| **Message-Driven Bean** | `OrderProcessingMDB`, `LowStockAlertMDB` |
+| **Servlet Filter** | Request monitoring and performance tracking |
+| **JMS Queue** | `jms/OrderProcessingQueue` |
+| **JMS Topic** | `jms/LowStockTopic` |
+
+## 📨 JMS Checkout Workflow
+
+The application utilizes asynchronous messaging to decouple the checkout process from inventory management:
+
+| Component | Responsibility |
+| :--- | :--- |
+| **`OrderProcessingQueue`** | JMS Queue for handling asynchronous order processing. |
+| **`OrderProcessingMDB`** | Message-Driven Bean that consumes messages from the queue, creates the order in the database, and initiates stock deduction. |
+| **`LowStockTopic`** | JMS Topic for publishing low-stock events when inventory falls below thresholds. |
+| **`LowStockAlertMDB`** | Message-Driven Bean that listens to the topic and generates admin alerts. |
+
+### Transactional Behavior & Failure Handling
+
+The checkout process is divided into **two distinct stages**:
+
+1.  **Synchronous Stage:** The `@Stateful` bean manages the shopping cart state. When the user initiates checkout, the cart data is captured and a message is dispatched to the `OrderProcessingQueue`.
+2.  **Asynchronous Stage:** The `@MessageDriven` bean consumes the message and executes the order creation and stock deduction. 
+
+**Important:** The order creation and stock deduction are intended to execute within the same JTA transaction inside the MDB. However, because the synchronous cart stage and the asynchronous order stage are separate, there is no distributed transaction spanning them. 
+
+Furthermore, if the MDB processes a message but fails before acknowledging it (e.g., due to a server crash), the messaging provider may **redeliver** the message. This introduces a risk of **duplicate processing** (e.g., duplicate orders or double stock deduction). In a production system, idempotent message processing (e.g., using a unique message ID) and a Dead Letter Queue (DLQ) strategy would be required.
 
 ## 🛠️ Technology Stack
 
@@ -46,8 +75,10 @@ The backend leverages the full power of Jakarta EE, utilizing Stateless, Statefu
 | **Backend** | Java 17, Jakarta EE 10, EJB, JMS, JPA, EclipseLink |
 | **Frontend** | JSP, JSTL, HTML5, CSS, Vanilla JS, Gson |
 | **Database** | MySQL 8.0 (Connector/J 8.4) |
-| **Server** | Payara / GlassFish |
+| **Server** | Payara 6.2025.11 (tested) |
 | **Testing** | JUnit 5.10, Mockito 5.11, Arquillian, JMeter |
+
+> ⚠️ **Security Notice:** This project was built for educational purposes. **Customer and Admin passwords are currently stored and compared in plaintext in the database.** Never use real or reused passwords with this application. See "Future Enhancements" for production security requirements.
 
 ## 📸 System Showcase
 
@@ -66,9 +97,11 @@ The database (`techmart_online`) utilizes JPA entities with the following core r
 - **Customer** → **Cart** (One-to-One)
 - **Customer** → **CustomerOrder** (One-to-Many)
 - **Category** → **Product** (One-to-Many)
-- **Product** ↔ **Warehouse** (Many-to-Many via `Inventory` entity)
 - **Cart** → **CartItem** (One-to-Many)
 - **CustomerOrder** → **OrderItem** (One-to-Many)
+
+**Inventory Relationship:**
+A **Product** can be stored across multiple **Warehouses**, while each **Warehouse** can contain multiple **Products**. The `Inventory` entity manages this many-to-many relationship and stores warehouse-specific stock quantities and reorder thresholds.
 
 **Entity-Relationship Diagram:**
 <p align="center">
@@ -77,21 +110,52 @@ The database (`techmart_online`) utilizes JPA entities with the following core r
 
 ## 🏗️ System Architecture
 
-1. **Client Layer:** JSP views served to the browser. Interactivity handled via standard HTML forms and limited `fetch()` calls.
+1. **Client Layer:** JSP views served to the browser.
 2. **Controller Layer (Servlets):** Intercepts HTTP requests, enforces session checks, and routes to EJBs.
 3. **Business Layer (EJBs):**
-    - *Stateful:* Manages shopping cart state.
-    - *Stateless:* Handles business logic (e.g., checkout).
-    - *Singleton:* Maintains the inventory cache.
-    - *Message-Driven:* Consumes JMS messages for order processing and low-stock alerts.
+    - *Stateful (`ShoppingCartServiceBean`):* Manages shopping cart state and checkout initiation.
+    - *Stateless:* Handles general business logic and data access (e.g., `ProductCatalogServiceBean`, DAOs).
+    - *Singleton (`InventoryCacheServiceBean`):* Maintains the inventory cache.
+    - *Message-Driven (`OrderProcessingMDB`, `LowStockAlertMDB`):* Consumes JMS messages asynchronously.
 4. **Data Layer (JPA/EclipseLink):** Manages transactional persistence to MySQL via the `jdbc/TechMartDS` datasource.
+
+## ⚙️ Setup & Deployment
+
+### Prerequisites
+- **JDK 17**
+- **MySQL Server 8.0**
+- **Payara Server 6.2025.11** (tested)
+- **Maven**
+
+### 1. Database Setup
+1. Create a MySQL database named `techmart_online`.
+2. Ensure you have a database user with the correct privileges.
+
+### 2. Application Server Configuration
+This application requires specific JNDI resources to be configured on the server:
+1. **JDBC Connection Pool:** Create a pool pointing to your MySQL database.
+2. **JDBC Resource:** Create a JNDI resource named `jdbc/TechMartDS` mapping to the pool.
+3. **JMS Resources:**
+   - Create a Queue named `jms/OrderProcessingQueue`.
+   - Create a Topic named `jms/LowStockTopic`.
+
+### 3. Build and Deploy
+1. Clone the repository.
+2. Build the project: `mvn clean package` (generates a `.war` file).
+3. Deploy the WAR file to Payara.
+4. Access the application via the deployed context path.
 
 ## 🚀 Future Enhancements & Known Issues
 
-*(Note: This project was built to explore enterprise patterns. The following are improvements identified for production readiness).*
-- [ ] **Security:** Implement BCrypt for password hashing (currently uses direct field comparison).
-- [ ] **Security:** Migrate from basic HTTP session auth to JWT or OAuth2.
+- [ ] **Security:** Implement BCrypt or Argon2 password hashing.
+- [ ] **Security:** Implement secure session management (session fixation protection, expiration).
+- [ ] **Security:** Introduce role-based authorization for customer and admin operations.
+- [ ] **Security:** Implement CSRF protection for state-changing requests.
+- [ ] **Security:** Enforce HTTPS for deployment.
+- [ ] **Security:** Add server-side input validation.
 - [ ] **Infrastructure:** Add Docker configuration and a GitHub Actions CI/CD pipeline.
+- [ ] **Architecture:** Implement idempotent message processing to prevent duplicate order creation on JMS redelivery.
+- [ ] **Architecture:** Implement a Dead Letter Queue (DLQ) strategy for handling failed JMS message processing.
 - [ ] **Testing:** Expand unit test coverage for edge cases in the checkout flow.
 
 ## 👨‍💻 Author
