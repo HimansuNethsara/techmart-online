@@ -38,8 +38,8 @@ The backend leverages the full power of Jakarta EE, utilizing Stateless, Statefu
 
 | Component | Implementation |
 | :--- | :--- |
-| **Stateful EJB** | `ShoppingCartServiceBean` |
-| **Stateless EJB** | `ProductCatalogServiceBean`, DAOs |
+| **Stateful EJB** | `ShoppingCartServiceBean` (Manages cart state and checkout) |
+| **Stateless EJB** | `ProductCatalogServiceBean`, `OrderDao`, `CustomerDao` |
 | **Singleton EJB** | `InventoryCacheServiceBean` |
 | **Message-Driven Bean** | `OrderProcessingMDB`, `LowStockAlertMDB` |
 | **Servlet Filter** | Request monitoring and performance tracking |
@@ -52,8 +52,8 @@ The application utilizes asynchronous messaging to decouple the checkout process
 
 | Component | Responsibility |
 | :--- | :--- |
-| **`OrderProcessingQueue`** | JMS Queue for handling asynchronous order processing. |
-| **`OrderProcessingMDB`** | Message-Driven Bean that consumes messages from the queue, creates the order in the database, and initiates stock deduction. |
+| **`OrderProcessingQueue`** | JMS Queue for handling asynchronous inventory deduction. |
+| **`OrderProcessingMDB`** | Message-Driven Bean that consumes messages from the queue and deducts stock via the `InventoryCacheServiceBean`. |
 | **`LowStockTopic`** | JMS Topic for publishing low-stock events when inventory falls below thresholds. |
 | **`LowStockAlertMDB`** | Message-Driven Bean that listens to the topic and generates admin alerts. |
 
@@ -61,12 +61,10 @@ The application utilizes asynchronous messaging to decouple the checkout process
 
 The checkout process is divided into **two distinct stages**:
 
-1.  **Synchronous Stage:** The `@Stateful` bean manages the shopping cart state. When the user initiates checkout, the cart data is captured and a message is dispatched to the `OrderProcessingQueue`.
-2.  **Asynchronous Stage:** The `@MessageDriven` bean consumes the message and executes the order creation and stock deduction. 
+1.  **Synchronous Stage (Stateful EJB):** When the user initiates checkout, the `@Stateful ShoppingCartServiceBean` handles the transaction synchronously. It creates the order in the database using `orderDao.placeOrder()` and then sends a message to the `OrderProcessingQueue`. 
+2.  **Asynchronous Stage (MDB):** The `@MessageDriven OrderProcessingMDB` consumes the message and executes the inventory deduction using container-managed transactions (default `REQUIRED`).
 
-**Important:** The order creation and stock deduction are intended to execute within the same JTA transaction inside the MDB. However, because the synchronous cart stage and the asynchronous order stage are separate, there is no distributed transaction spanning them. 
-
-Furthermore, if the MDB processes a message but fails before acknowledging it (e.g., due to a server crash), the messaging provider may **redeliver** the message. This introduces a risk of **duplicate processing** (e.g., duplicate orders or double stock deduction). In a production system, idempotent message processing (e.g., using a unique message ID) and a Dead Letter Queue (DLQ) strategy would be required.
+**Important:** The order creation happens synchronously before the message is sent. If the MDB fails to process the message, the order still exists in the database, but the stock is not deducted. Furthermore, if the messaging provider redelivers the message, the MDB will deduct the stock again, leading to **double deduction**. In a production system, idempotent processing (checking if the stock deduction for this order ID has already occurred) and a Dead Letter Queue (DLQ) strategy would be essential.
 
 ## 🛠️ Technology Stack
 
@@ -75,7 +73,7 @@ Furthermore, if the MDB processes a message but fails before acknowledging it (e
 | **Backend** | Java 17, Jakarta EE 10, EJB, JMS, JPA, EclipseLink |
 | **Frontend** | JSP, JSTL, HTML5, CSS, Vanilla JS, Gson |
 | **Database** | MySQL 8.0 (Connector/J 8.4) |
-| **Server** | Payara 6.2025.11 (tested) |
+| **Server** | Payara 6.2025.11 (Developer tested environment) |
 | **Testing** | JUnit 5.10, Mockito 5.11, Arquillian, JMeter |
 
 > ⚠️ **Security Notice:** This project was built for educational purposes. **Customer and Admin passwords are currently stored and compared in plaintext in the database.** Never use real or reused passwords with this application. See "Future Enhancements" for production security requirements.
@@ -113,10 +111,10 @@ A **Product** can be stored across multiple **Warehouses**, while each **Warehou
 1. **Client Layer:** JSP views served to the browser.
 2. **Controller Layer (Servlets):** Intercepts HTTP requests, enforces session checks, and routes to EJBs.
 3. **Business Layer (EJBs):**
-    - *Stateful (`ShoppingCartServiceBean`):* Manages shopping cart state and checkout initiation.
-    - *Stateless:* Handles general business logic and data access (e.g., `ProductCatalogServiceBean`, DAOs).
-    - *Singleton (`InventoryCacheServiceBean`):* Maintains the inventory cache.
-    - *Message-Driven (`OrderProcessingMDB`, `LowStockAlertMDB`):* Consumes JMS messages asynchronously.
+    - *Stateful (`ShoppingCartServiceBean`):* Manages shopping cart state, executes `checkout()`, creates the order synchronously, and dispatches the JMS message.
+    - *Stateless:* Handles general business logic and data access (e.g., `ProductCatalogServiceBean`, `OrderDao`).
+    - *Singleton (`InventoryCacheServiceBean`):* Maintains the inventory cache and handles stock adjustments.
+    - *Message-Driven (`OrderProcessingMDB`):* Consumes JMS messages and triggers the `InventoryCacheServiceBean` to deduct stock.
 4. **Data Layer (JPA/EclipseLink):** Manages transactional persistence to MySQL via the `jdbc/TechMartDS` datasource.
 
 ## ⚙️ Setup & Deployment
@@ -124,7 +122,7 @@ A **Product** can be stored across multiple **Warehouses**, while each **Warehou
 ### Prerequisites
 - **JDK 17**
 - **MySQL Server 8.0**
-- **Payara Server 6.2025.11** (tested)
+- **Payara Server 6.2025.11** 
 - **Maven**
 
 ### 1. Database Setup
@@ -142,8 +140,7 @@ This application requires specific JNDI resources to be configured on the server
 ### 3. Build and Deploy
 1. Clone the repository.
 2. Build the project: `mvn clean package` (generates a `.war` file).
-3. Deploy the WAR file to Payara.
-4. Access the application via the deployed context path.
+3. Deploy the WAR file to your Payara server.
 
 ## 🚀 Future Enhancements & Known Issues
 
@@ -154,7 +151,7 @@ This application requires specific JNDI resources to be configured on the server
 - [ ] **Security:** Enforce HTTPS for deployment.
 - [ ] **Security:** Add server-side input validation.
 - [ ] **Infrastructure:** Add Docker configuration and a GitHub Actions CI/CD pipeline.
-- [ ] **Architecture:** Implement idempotent message processing to prevent duplicate order creation on JMS redelivery.
+- [ ] **Architecture:** Implement idempotent message processing to prevent double stock deduction on JMS redelivery.
 - [ ] **Architecture:** Implement a Dead Letter Queue (DLQ) strategy for handling failed JMS message processing.
 - [ ] **Testing:** Expand unit test coverage for edge cases in the checkout flow.
 
@@ -163,4 +160,4 @@ This application requires specific JNDI resources to be configured on the server
 **Himansu Nethsara Ranasinghe**
 - 🎓 BSc (Hons) Software Engineering Undergraduate (JIAT / BCU)
 - 🔗 [LinkedIn](https://www.linkedin.com/in/himansu-nethsara/)
-- 🐙 [GitHub](https://github.com/HimansuNethsara)    
+- 🐙 [GitHub](https://github.com/HimansuNethsara)
